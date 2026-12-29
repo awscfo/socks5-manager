@@ -12,7 +12,8 @@
 #   UDP端口范围  默认 40000-40099
 #
 # 做了什么：
-#   1. 机器上还没装代理时，下载 s5_secured_v3.sh (固定版本，核对 SHA256) 并自动完成安装
+#   1. 机器上还没装代理时，下载 s5_secured_v3.sh (固定版本，核对 SHA256) 并自动完成安装；
+#      机器上是旧版 s5_secured.sh 装的代理 (Gost v2) 时，自动升级到新版，端口和账号密码不变
 #   2. 安装 /usr/local/bin/s5-ensure 和一个每分钟运行一次的 systemd 定时器，负责：
 #        - 公网 IP 变了 (换弹性 IP、停机再开机)：更新配置并重启代理
 #        - 配置里没有 HTTP 代理 (例如用菜单 [5]/[8] 重新生成过配置)：自动补回
@@ -101,10 +102,17 @@ if [ ! -e "$CONF" ] && [ ! -e "$YAML" ] && [ ! -e /usr/local/bin/gost ] && [ ! -
     echo "代理已卸载，s5-ensure 已自行清理"
     exit 0
 fi
-[ -f "$CONF" ] && [ -f "$YAML" ] || exit 0
+if [ ! -f "$CONF" ] || [ ! -f "$YAML" ]; then
+    # 定时器调用时不出声；人在查看时要说明原因
+    [ "$1" = "--show" ] && { echo "代理的配置文件不完整 (多半是旧版脚本装的，或安装中断)。重新执行一次安装命令即可修复。"; exit 1; }
+    exit 0
+fi
 
 SERVER_IP=""; SOCKS_PORT=""; SOCKS_USER=""; SOCKS_PASS=""
-. "$CONF" 2>/dev/null || exit 0
+if ! . "$CONF" 2>/dev/null; then
+    [ "$1" = "--show" ] && { echo "读取 $CONF 失败，请用 sudo s5 选 [5] 重新配置。"; exit 1; }
+    exit 0
+fi
 HTTP_PORT=""; HTTP_FAILED=""
 [ -f "$EXTRA" ] && . "$EXTRA" 2>/dev/null
 
@@ -114,7 +122,7 @@ if [ "$1" = "--show" ]; then
     # 先做一次检查 (刚换完 IP 不用等定时器)，再重新读取配置后显示
     if [ -z "$S5_NO_REFRESH" ]; then
         "$SELF" --wait >/dev/null 2>&1
-        . "$CONF" 2>/dev/null || exit 0
+        . "$CONF" 2>/dev/null || { echo "读取 $CONF 失败，请用 sudo s5 选 [5] 重新配置。"; exit 1; }
         HTTP_PORT=""; HTTP_FAILED=""
         [ -f "$EXTRA" ] && . "$EXTRA" 2>/dev/null
     fi
@@ -124,6 +132,10 @@ if [ "$1" = "--show" ]; then
         echo "HTTP:   http://$SOCKS_USER:$SOCKS_PASS@$SERVER_IP:$HTTP_PORT"
     elif [ -n "$HTTP_FAILED" ]; then
         echo "HTTP:   未启用 (端口 $HTTP_PORT 启用失败，多半是被别的程序占用；排除后重新执行安装命令)"
+    elif [ -n "$HTTP_PORT" ] && { ! is_safe_token "$SOCKS_USER" || ! is_safe_token "$SOCKS_PASS"; }; then
+        echo "HTTP:   未启用 (账号或密码里有特殊字符；用 sudo s5 选 [5] 改成只含字母、数字和 . _ - ~ 后会自动启用)"
+    elif [ -n "$HTTP_PORT" ] && ! systemctl is-active -q socks5; then
+        echo "HTTP:   未启用 (代理服务没有运行)"
     else
         echo "HTTP:   未启用"
     fi
@@ -219,6 +231,55 @@ ENSURE_EOF
     chmod 755 "$ENSURE"
 }
 
+# 安装脚本自己装依赖时不会等待 apt 锁。新实例首次开机时系统的自动更新常常正占着锁，
+# 所以这里先带着等待把依赖装好 (装不上也不终止：必需的命令后面安装脚本还会再检查)。
+install_deps() {
+    command -v apt-get >/dev/null 2>&1 || return 0
+    local c need=0
+    for c in iptables ping ip ss openssl tar gzip; do
+        command -v "$c" >/dev/null 2>&1 || need=1
+    done
+    [ "$need" -eq 1 ] || return 0
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1
+    apt-get -o DPkg::Lock::Timeout=300 install -yqq --no-install-recommends \
+        iptables iputils-ping iproute2 openssl tar gzip ca-certificates >/dev/null 2>&1
+}
+
+# 下载安装脚本 (固定版本) 并核对 SHA256
+fetch_main() {
+    rm -f "$MAIN_FILE"
+    curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 10 --max-time 120 -o "$MAIN_FILE" "$MAIN_URL" \
+        || { rm -f "$MAIN_FILE"; fail "下载安装脚本失败：$MAIN_URL"; }
+    local got
+    got=$(sha256sum "$MAIN_FILE" | cut -d' ' -f1)
+    if [ "$got" != "$MAIN_SHA256" ]; then
+        rm -f "$MAIN_FILE"
+        fail "安装脚本 SHA256 不一致 (实际 $got)，已删除，未执行"
+    fi
+}
+
+# 把回答喂给安装脚本并运行。安装脚本会优先从终端读输入，所以用 setsid 让它脱离终端，
+# 只读这里给的回答。过程输出里有密码，只写进 root 才能读的日志。
+run_main() {
+    : > "$LOG"; chmod 600 "$LOG"
+    local detach=""
+    command -v setsid >/dev/null 2>&1 && detach="setsid -w"
+    printf '%s\n' "$@" | $detach timeout 900 bash "$MAIN_FILE" >"$LOG" 2>&1
+    local rc=$?
+    rm -f "$MAIN_FILE"
+    return $rc
+}
+
+wait_listen() {
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        ss -tln 2>/dev/null | grep -qE "[:.]$1([[:space:]]|\$)" && return 0
+        sleep 1
+    done
+    return 1
+}
+
 write_units() {
     cat > /etc/systemd/system/s5-ensure.service <<EOF
 [Unit]
@@ -286,65 +347,52 @@ main() {
         command -v "$c" >/dev/null 2>&1 || fail "缺少命令 $c"
     done
 
-    # ---- 1. 还没装代理就先安装 ----
-    if [ -f "$CONF" ] && [ -x /usr/local/bin/gost ]; then
+    # ---- 1. 三种情况：新版已装 / 旧版脚本装的 (没有 Gost 配置文件) / 还没装 ----
+    local rc
+    if [ -f "$CONF" ] && [ -x /usr/local/bin/gost ] && [ -f "$YAML" ]; then
         say "检测到已安装，沿用现有的 SOCKS5 端口和账号密码 (要修改请用 sudo s5 选 [5])。"
+    elif [ -f "$CONF" ] && [ -x /usr/local/bin/gost ]; then
+        # 旧版 s5_secured.sh：Gost v2，密码写在启动命令里，没有 UDP 和 HTTP。
+        # 用安装脚本的菜单 [8] 换成新内核并重建服务，端口、账号、密码保持不变。
+        local old_port
+        old_port=$( . "$CONF" 2>/dev/null; echo "$SOCKS_PORT" )
+        is_port "$old_port" || fail "读不到旧版配置里的 SOCKS5 端口；请先执行 sudo s5 选 [9] 卸载，再重新执行本命令"
+        say "检测到旧版脚本安装的代理，正在升级 (端口和账号密码保持不变，代理会重启一次)..."
+        install_deps
+        # 之前执行过本脚本的话定时器已经在跑：升级期间先停掉，免得它中途插手 (后面会重新启用)
+        systemctl stop s5-ensure.timer s5-ensure.service >/dev/null 2>&1
+        # 旧配置里没有 UDP 范围：补上，让升级后的服务按本次指定的范围开放 UDP
+        grep -q '^UDP_PORT_MIN=' "$CONF" 2>/dev/null \
+            || printf 'UDP_PORT_MIN=%s\nUDP_PORT_MAX=%s\n' "$lo" "$hi" >> "$CONF"
+        fetch_main
+        # 菜单选 8 (重新下载内核并重建服务)，再选 10 退出
+        run_main 8 10
+        rc=$?
+        [ -f "$YAML" ] || fail "升级没有完成 (退出码 ${rc})，过程见 ${LOG} (仅 root 可读)"
+        wait_listen "$old_port" || fail "升级后 SOCKS5 端口 ${old_port} 没有进入监听状态，过程见 ${LOG}"
+        say "升级完成。"
     else
         port_busy "$S5_PORT" && fail "端口 ${S5_PORT} 已被占用"
-
-        # 安装脚本自己装依赖时不会等待 apt 锁。新实例首次开机时系统的自动更新常常正占着锁，
-        # 所以这里先带着等待把依赖装好 (装不上也不终止：必需的命令后面安装脚本还会再检查)。
-        if command -v apt-get >/dev/null 2>&1; then
-            local need=0
-            for c in iptables ping ip ss openssl tar gzip; do
-                command -v "$c" >/dev/null 2>&1 || need=1
-            done
-            if [ "$need" -eq 1 ]; then
-                export DEBIAN_FRONTEND=noninteractive
-                apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1
-                apt-get -o DPkg::Lock::Timeout=300 install -yqq --no-install-recommends \
-                    iptables iputils-ping iproute2 openssl tar gzip ca-certificates >/dev/null 2>&1
-            fi
-        fi
+        install_deps
 
         local ip
         ip=$(public_ip)
         [ -n "$ip" ] || fail "取不到公网 IPv4 (实例是否有公网 IP？)"
 
-        rm -f "$MAIN_FILE"
-        curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 10 --max-time 120 -o "$MAIN_FILE" "$MAIN_URL" \
-            || { rm -f "$MAIN_FILE"; fail "下载安装脚本失败：$MAIN_URL"; }
-        local got
-        got=$(sha256sum "$MAIN_FILE" | cut -d' ' -f1)
-        if [ "$got" != "$MAIN_SHA256" ]; then
-            rm -f "$MAIN_FILE"
-            fail "安装脚本 SHA256 不一致 (实际 $got)，已删除，未执行"
-        fi
+        fetch_main
+        # 按安装脚本的提问顺序回答：公网 IP、端口、用户名、密码、UDP 范围、按任意键、菜单选 10 退出
+        run_main "$ip" "$S5_PORT" "$S5_USER" "$S5_PASS" "$S5_UDP" "" 10
+        rc=$?
 
-        # 按安装脚本的提问顺序回答：公网 IP、端口、用户名、密码、UDP 范围、按任意键、菜单选 10 退出。
-        # 安装脚本会优先从终端读输入，所以用 setsid 让它脱离终端，只读这里给的回答。
-        # 安装过程的输出里有密码，只写进 root 才能读的日志。
-        : > "$LOG"; chmod 600 "$LOG"
-        local detach=""
-        command -v setsid >/dev/null 2>&1 && detach="setsid -w"
-        printf '%s\n%s\n%s\n%s\n%s\n\n10\n' "$ip" "$S5_PORT" "$S5_USER" "$S5_PASS" "$S5_UDP" \
-            | $detach timeout 900 bash "$MAIN_FILE" >"$LOG" 2>&1
-        local rc=$?
-        rm -f "$MAIN_FILE"
-
-        [ -f "$CONF" ] && [ -x /usr/local/bin/gost ] || fail "安装没有完成 (退出码 ${rc})，过程见 ${LOG} (仅 root 可读)"
+        [ -f "$CONF" ] && [ -x /usr/local/bin/gost ] && [ -f "$YAML" ] \
+            || fail "安装没有完成 (退出码 ${rc})，过程见 ${LOG} (仅 root 可读)"
         local problem
         problem=$( . "$CONF" 2>/dev/null
                    [ "$SOCKS_PORT" = "$S5_PORT" ] || echo "端口与设定不符"
                    [ -z "$S5_USER" ] || [ "$SOCKS_USER" = "$S5_USER" ] || echo "用户名与设定不符"
                    [ -z "$S5_PASS" ] || [ "$SOCKS_PASS" = "$S5_PASS" ] || echo "密码与设定不符" )
         [ -z "$problem" ] || fail "$(echo "$problem" | head -n 1)，过程见 ${LOG} (仅 root 可读)"
-        local i ok=0
-        for i in 1 2 3 4 5 6 7 8 9 10; do
-            if ss -tln 2>/dev/null | grep -qE "[:.]${S5_PORT}([[:space:]]|\$)"; then ok=1; break; fi
-            sleep 1
-        done
-        [ "$ok" -eq 1 ] || fail "SOCKS5 端口 ${S5_PORT} 没有进入监听状态，过程见 ${LOG}"
+        wait_listen "$S5_PORT" || fail "SOCKS5 端口 ${S5_PORT} 没有进入监听状态，过程见 ${LOG}"
         say "SOCKS5 安装完成。"
     fi
 
@@ -377,9 +425,10 @@ main() {
 
     # 连接地址里有密码：只在终端里显示，不写进开机日志
     if [ -t 1 ]; then
-        S5_NO_REFRESH=1 "$ENSURE" --show
+        S5_NO_REFRESH=1 "$ENSURE" --show || fail "没能显示连接地址，见上面的提示"
     else
         systemctl is-active -q socks5 || say "注意：代理服务当前没有运行，启动命令：sudo systemctl start socks5"
+        grep -q '^- name: http$' "$YAML" 2>/dev/null || say "注意：HTTP 代理没有启用，原因见 sudo s5-ensure --show"
         say "部署完成。查看连接地址：sudo s5-ensure --show"
     fi
 }
