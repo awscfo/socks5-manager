@@ -66,7 +66,8 @@ write_ensure() {
 #!/bin/bash
 # 由 s5_aws.sh 安装，s5-ensure.timer 每分钟调用一次。
 #   s5-ensure          检查并修正：公网 IP 变化、HTTP 代理服务缺失
-#   s5-ensure --show   显示当前连接地址
+#   s5-ensure --wait   同上，但有另一个检查正在进行时等它做完而不是直接跳过
+#   s5-ensure --show   先检查一次，再显示当前连接地址
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 CONF=/etc/socks5_gost.conf
 YAML=/etc/socks5_gost.yaml
@@ -110,18 +111,50 @@ HTTP_PORT=""; HTTP_FAILED=""
 http_in_yaml() { grep -q '^- name: http$' "$YAML" 2>/dev/null; }
 
 if [ "$1" = "--show" ]; then
+    # 先做一次检查 (刚换完 IP 不用等定时器)，再重新读取配置后显示
+    if [ -z "$S5_NO_REFRESH" ]; then
+        "$SELF" --wait >/dev/null 2>&1
+        . "$CONF" 2>/dev/null || exit 0
+        HTTP_PORT=""; HTTP_FAILED=""
+        [ -f "$EXTRA" ] && . "$EXTRA" 2>/dev/null
+    fi
+    systemctl is-active -q socks5 || echo "注意：代理服务当前没有运行，启动命令：sudo systemctl start socks5"
     echo "SOCKS5: socks5://$SOCKS_USER:$SOCKS_PASS@$SERVER_IP:$SOCKS_PORT"
     if [ -n "$HTTP_PORT" ] && http_in_yaml; then
         echo "HTTP:   http://$SOCKS_USER:$SOCKS_PASS@$SERVER_IP:$HTTP_PORT"
+    elif [ -n "$HTTP_FAILED" ]; then
+        echo "HTTP:   未启用 (端口 $HTTP_PORT 启用失败，多半是被别的程序占用；排除后重新执行安装命令)"
     else
         echo "HTTP:   未启用"
     fi
     exit 0
 fi
 
-# 同一时刻只允许一个实例在改配置
+# 同一时刻只允许一个实例在改配置。定时器触发时遇到占用就跳过；--wait 则等对方做完
 exec 9>/run/s5-ensure.lock
-if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi
+if command -v flock >/dev/null 2>&1; then
+    if [ "$1" = "--wait" ]; then flock -w 90 9 || exit 0; else flock -n 9 || exit 0; fi
+fi
+
+# HTTP 代理自检，只看代理本身的应答，不依赖外网是否可达：
+#   不带密码必须被拒 (407)；带正确密码必须不被拒 (目标是本机一个关闭的端口，正常会得到 503)
+http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 8 -x "$1" http://127.0.0.1:9/ 2>/dev/null; }
+check_http() {
+    local i a b
+    for i in 1 2 3 4 5; do
+        a=$(http_code "http://127.0.0.1:$HTTP_PORT")
+        if [ "$a" = "407" ]; then
+            b=$(http_code "http://$SOCKS_USER:$SOCKS_PASS@127.0.0.1:$HTTP_PORT")
+            [ -n "$b" ] && [ "$b" != "407" ] && [ "$b" != "000" ]
+            return
+        fi
+        # 有应答但没要求密码：不能接受
+        [ -n "$a" ] && [ "$a" != "000" ] && return 1
+        # 还没开始监听：稍等再试
+        sleep 2
+    done
+    return 1
+}
 
 changed=0
 added_http=0
@@ -167,8 +200,7 @@ fi
 if [ "$added_http" -eq 1 ]; then
     if [ "$was_active" -eq 0 ]; then
         rm -f "$YAML.bak"
-    elif curl -fs --retry 2 --max-time 15 -o /dev/null -x "http://$SOCKS_USER:$SOCKS_PASS@127.0.0.1:$HTTP_PORT" https://checkip.amazonaws.com \
-         && ! curl -fs --max-time 10 -o /dev/null -x "http://127.0.0.1:$HTTP_PORT" https://checkip.amazonaws.com; then
+    elif check_http; then
         rm -f "$YAML.bak"
         echo "HTTP 代理已启用，端口 $HTTP_PORT"
     else
@@ -260,6 +292,21 @@ main() {
     else
         port_busy "$S5_PORT" && fail "端口 ${S5_PORT} 已被占用"
 
+        # 安装脚本自己装依赖时不会等待 apt 锁。新实例首次开机时系统的自动更新常常正占着锁，
+        # 所以这里先带着等待把依赖装好 (装不上也不终止：必需的命令后面安装脚本还会再检查)。
+        if command -v apt-get >/dev/null 2>&1; then
+            local need=0
+            for c in iptables ping ip ss openssl tar gzip; do
+                command -v "$c" >/dev/null 2>&1 || need=1
+            done
+            if [ "$need" -eq 1 ]; then
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1
+                apt-get -o DPkg::Lock::Timeout=300 install -yqq --no-install-recommends \
+                    iptables iputils-ping iproute2 openssl tar gzip ca-certificates >/dev/null 2>&1
+            fi
+        fi
+
         local ip
         ip=$(public_ip)
         [ -n "$ip" ] || fail "取不到公网 IPv4 (实例是否有公网 IP？)"
@@ -324,14 +371,15 @@ main() {
     # ---- 3. 安装自检程序与定时器，并立即执行一次 ----
     write_ensure
     write_units
-    "$ENSURE"
+    "$ENSURE" --wait
     systemctl enable --now s5-ensure.timer >/dev/null 2>&1 \
         || say "注意：定时器没有启用成功，公网 IP 变化后需要手动执行 sudo s5-ensure"
 
     # 连接地址里有密码：只在终端里显示，不写进开机日志
     if [ -t 1 ]; then
-        "$ENSURE" --show
+        S5_NO_REFRESH=1 "$ENSURE" --show
     else
+        systemctl is-active -q socks5 || say "注意：代理服务当前没有运行，启动命令：sudo systemctl start socks5"
         say "部署完成。查看连接地址：sudo s5-ensure --show"
     fi
 }
